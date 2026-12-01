@@ -56,4 +56,4 @@ multiple-user selection (`tokens.json`), browser-cookie import, and blocking unt
 ## Credit and license
 
 The behaviour is ported from `advent-of-code-data` by Wim Glenn, which is MIT licensed.
-Keep its copyright notice with this code, and add your own `LICENSE` file.
+Released under the MIT license; see `LICENSE`, which keeps the upstream copyright notice.
