@@ -48,8 +48,9 @@ a `String` method such as `time.Duration`), integral floats, or integral `*big.I
 If an answer was sent but no usable reply came back (dropped connection, non-200 or
 redirect, unexpected page), `Submit` returns an error with `Posted == true` and records
 the attempt as `aocd: unknown result (...)` in the history, so the same value is then
-blocked: check the website before retrying. Answer POSTs have no client-side timeout
-(GETs time out after 30s) unless you pass your own client with `WithHTTPClient`.
+blocked: check the website before retrying. Answer POSTs time out after
+2 minutes and GETs after 30s; change the POST limit with `WithPostTimeout` (0 disables it),
+or pass your own client with `WithHTTPClient`, whose settings then apply everywhere.
 `token2id.json` (which holds session tokens) is written with mode 0600.
 
 | Result.Outcome | meaning |
