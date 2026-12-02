@@ -34,6 +34,7 @@ type Client struct {
 	userAgent      string
 	hc             *http.Client
 	getTimeout     time.Duration // limit for GETs; 0 when the user supplied hc
+	postTimeout    time.Duration // limit for answer POSTs; 0 means none
 	waitOnCooldown bool
 
 	sleep func(time.Duration)
@@ -70,10 +71,16 @@ func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = strings
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
-			c.hc, c.getTimeout = hc, 0
+			c.hc, c.getTimeout, c.postTimeout = hc, 0, 0
 		}
 	}
 }
+
+// WithPostTimeout limits how long an answer submission may take (default 2
+// minutes; 0 means no limit). Keep it generous: if the limit hits after the server
+// received the answer, the reply is lost. aocd then records the attempt as an
+// unknown result and refuses to resend that answer until you check the website.
+func WithPostTimeout(d time.Duration) Option { return func(c *Client) { c.postTimeout = d } }
 
 // WithoutCooldownWait makes Submit return a TooRecent result instead of sleeping
 // and retrying when the server says an answer was submitted too recently.
@@ -81,13 +88,14 @@ func WithoutCooldownWait() Option { return func(c *Client) { c.waitOnCooldown = 
 
 // New creates a Client.
 func New(opts ...Option) (*Client, error) {
-	// The http.Client has no overall Timeout: an answer POST must not be
-	// abandoned after the server judged it. GETs get getTimeout via their context.
+	// The http.Client has no overall Timeout; GETs and POSTs get their own limits
+	// (getTimeout, postTimeout) through their request contexts.
 	c := &Client{
 		baseURL:        defaultBaseURL,
 		userAgent:      defaultUserAgent,
 		hc:             &http.Client{},
 		getTimeout:     30 * time.Second,
+		postTimeout:    2 * time.Minute,
 		waitOnCooldown: true,
 		sleep:          time.Sleep,
 		now:            time.Now,
@@ -201,13 +209,18 @@ func (c *Client) get(url, token string, followRedirects bool) (int, []byte, erro
 	return c.do(req, token, followRedirects)
 }
 
-// post sends a form without following redirects and without a time limit of its
-// own. sent reports whether the request may have reached the server (its
+// post sends a form without following redirects, limited by postTimeout. sent reports whether the request may have reached the server (its
 // headers were written), even when err is not nil.
 func (c *Client) post(url, token string, form string) (status int, body []byte, sent bool, err error) {
+	ctx := context.Background()
+	if c.postTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.postTimeout)
+		defer cancel()
+	}
 	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace),
 		http.MethodPost, url, strings.NewReader(form))
 	if err != nil {
 		return 0, nil, false, err

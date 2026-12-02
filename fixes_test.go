@@ -1,6 +1,7 @@
 package aocd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,8 +206,20 @@ func TestDetectFileAndFolderDays(t *testing.T) {
 func TestSubmitFailureAfterSendIsRecordedAndBlocks(t *testing.T) {
 	cases := map[string]struct {
 		handler func(w http.ResponseWriter, r *http.Request)
+		setup   func(c *Client)
 		check   func(t *testing.T, err error)
 	}{
+		"timeout": {
+			setup: func(c *Client) { c.postTimeout = 50 * time.Millisecond },
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done() // never reply; the client gives up
+			},
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("err = %v, want a deadline error", err)
+				}
+			},
+		},
 		"500": {
 			handler: func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
 			check: func(t *testing.T, err error) {
@@ -257,6 +270,9 @@ func TestSubmitFailureAfterSendIsRecordedAndBlocks(t *testing.T) {
 			f, c := newFake(t)
 			f.page = "<main>fresh</main>"
 			f.onPost = tc.handler
+			if tc.setup != nil {
+				tc.setup(c)
+			}
 			res, err := c.Submit(2026, 1, PartA, 77)
 			tc.check(t, err)
 			if !res.Posted {
@@ -672,5 +688,24 @@ func TestPartAutoFromScrapedFirstHalf(t *testing.T) {
 	}
 	if a, _ := os.ReadFile(filepath.Join(c.dataDir, testUser, "2026_01a_answer.txt")); string(a) != "11" {
 		t.Fatalf("answer a = %q", a)
+	}
+}
+
+func TestPostTimeoutOption(t *testing.T) {
+	c, err := New(WithDataDir(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.postTimeout != 2*time.Minute || c.getTimeout != 30*time.Second {
+		t.Fatalf("defaults: post %v, get %v", c.postTimeout, c.getTimeout)
+	}
+	c, _ = New(WithDataDir(t.TempDir()), WithPostTimeout(5*time.Second))
+	if c.postTimeout != 5*time.Second {
+		t.Fatalf("postTimeout = %v", c.postTimeout)
+	}
+	// A caller-supplied http.Client takes over all timeouts, unless WithPostTimeout follows it.
+	c, _ = New(WithDataDir(t.TempDir()), WithHTTPClient(&http.Client{}))
+	if c.postTimeout != 0 || c.getTimeout != 0 {
+		t.Fatalf("with own client: post %v, get %v", c.postTimeout, c.getTimeout)
 	}
 }
