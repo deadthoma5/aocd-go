@@ -26,6 +26,12 @@ type fakeAoC struct {
 	input   string
 	locked  bool
 	posted  []string
+
+	inputStatus    int    // if set, GET /input replies with this status
+	settingsStatus int    // if set, GET /settings replies with this status
+	settings       string // body of GET /settings, if set
+	// onPost, if set, handles POST /answer after it is recorded in posted.
+	onPost func(w http.ResponseWriter, r *http.Request)
 }
 
 func newFake(t *testing.T) (*fakeAoC, *Client) {
@@ -61,16 +67,37 @@ func (f *fakeAoC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if f.inputStatus != 0 {
+			w.WriteHeader(f.inputStatus)
+			return
+		}
 		w.Write([]byte(f.input))
 	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/answer"):
 		r.ParseForm()
 		f.posted = append(f.posted, r.Form.Get("level")+":"+r.Form.Get("answer"))
+		if f.onPost != nil {
+			f.onPost(w, r)
+			return
+		}
+		if len(f.replies) == 0 {
+			f.t.Errorf("unexpected POST %s", f.posted[len(f.posted)-1])
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		msg := f.replies[0]
 		f.replies = f.replies[1:]
 		w.Write([]byte("<html><body><main><article><p>" + msg + "</p></article></main></body></html>"))
 	case strings.HasSuffix(r.URL.Path, "/leaderboard/self"):
 		w.Write([]byte("<main><article><pre>" + f.stats + "</pre></article></main>"))
 	case strings.HasSuffix(r.URL.Path, "/settings"):
+		if f.settingsStatus != 0 {
+			w.WriteHeader(f.settingsStatus)
+			return
+		}
+		if f.settings != "" {
+			w.Write([]byte(f.settings))
+			return
+		}
 		w.Write([]byte(`<main><code>x-777-y</code><span>Link to https://github.com/octo</span></main>`))
 	default:
 		w.Write([]byte(f.page))

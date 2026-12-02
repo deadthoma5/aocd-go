@@ -22,6 +22,10 @@ Let the source path supply year and day (`AdventOfCode2026/day01/main.go` works)
 input, err := aocd.Input(aocd.MustHere())
 ```
 
+A file name and folder naming different days (`day07/p2.go`) is an error. With
+`-trimpath` the path is module-relative (`github.com/you/AdventOfCode2026/day01/main.go`),
+which still works if the year and day appear in it; otherwise pass them explicitly or use `aocd.Today()`.
+
 ## Token
 
 In order: `aocd.WithToken(...)`, `$AOC_SESSION`, first word of `~/.config/aocd/token`.
@@ -36,6 +40,17 @@ correct answer differs. It returns errors for empty/`"None"` answers and for the
 part a answer given to part b. If the server says you answered too recently it waits and
 retries (disable with `WithoutCooldownWait`). On the final day it submits part b
 ("done") for you once every other star is earned.
+
+Answers may be strings, `[]byte`, integers (named integer types too, but not ones with
+a `String` method such as `time.Duration`), integral floats, or integral `*big.Int`,
+`*big.Float` and `*big.Rat`; anything else is an error. The value is sent as given.
+
+If an answer was sent but no usable reply came back (dropped connection, non-200 or
+redirect, unexpected page), `Submit` returns an error with `Posted == true` and records
+the attempt as `aocd: unknown result (...)` in the history, so the same value is then
+blocked: check the website before retrying. Answer POSTs have no client-side timeout
+(GETs time out after 30s) unless you pass your own client with `WithHTTPClient`.
+`token2id.json` (which holds session tokens) is written with mode 0600.
 
 | Result.Outcome | meaning |
 |---|---|

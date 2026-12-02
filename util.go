@@ -1,11 +1,15 @@
 package aocd
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -82,7 +86,12 @@ func validate(year, day int) error {
 	return nil
 }
 
-// coerce turns an answer into the string that gets submitted.
+// coerce turns an answer into the string that gets submitted. It accepts
+// strings, []byte, integers of any kind (named integer types too, unless they have
+// a String method, which marks them as enums or durations rather than numbers),
+// integral floats, and integral *big.Int, *big.Float and *big.Rat values.
+// Anything else is an error, so that a value whose printed form is not an
+// answer (a time.Duration, a struct, a bool) is never submitted.
 func coerce(v any) (string, error) {
 	switch x := v.(type) {
 	case nil:
@@ -91,23 +100,41 @@ func coerce(v any) (string, error) {
 		return x, nil
 	case []byte:
 		return string(x), nil
-	case int:
-		return strconv.Itoa(x), nil
-	case int8, int16, int32, int64:
-		return fmt.Sprint(x), nil
-	case uint, uint8, uint16, uint32, uint64:
-		return fmt.Sprint(x), nil
-	case float32:
-		return coerceFloat(float64(x), v)
-	case float64:
-		return coerceFloat(x, v)
+	case time.Duration:
+		return "", fmt.Errorf("aocd: cannot coerce %T value %v to a string answer", v, v)
 	case *big.Int:
 		if x == nil {
 			return "", ErrNonAnswer
 		}
 		return x.String(), nil
+	case *big.Float:
+		if x == nil {
+			return "", ErrNonAnswer
+		}
+		if !x.IsInt() {
+			return "", fmt.Errorf("aocd: cannot coerce non-integral %T value %v to a string answer", v, v)
+		}
+		return x.Text('f', 0), nil
+	case *big.Rat:
+		if x == nil {
+			return "", ErrNonAnswer
+		}
+		if !x.IsInt() {
+			return "", fmt.Errorf("aocd: cannot coerce non-integral %T value %v to a string answer", v, v)
+		}
+		return x.Num().String(), nil
 	case fmt.Stringer:
-		return x.String(), nil
+		// A named number with a String method is an enum or a unit, not an answer.
+		return "", fmt.Errorf("aocd: cannot coerce %T value %v to a string answer", v, v)
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float32, reflect.Float64:
+		return coerceFloat(rv.Float(), v)
 	}
 	return "", fmt.Errorf("aocd: cannot coerce %T value %v to a string answer", v, v)
 }
@@ -124,13 +151,25 @@ func isNonAnswer(s string) bool {
 }
 
 // writeFileAtomic writes via a temp file and rename, so a half-written file is
-// never mistaken for valid data.
-func writeFileAtomic(path string, data []byte) error {
+// never mistaken for valid data. A new file gets perm, reduced by the process
+// umask as usual. An existing file keeps its permission bits; if perm grants
+// nothing to group and others (a private file such as token2id.json), those
+// bits are also cleared from the existing mode, so a secret never stays readable
+// by others.
+func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".aocd-*")
+	var keep fs.FileMode
+	st, statErr := os.Stat(path)
+	if statErr == nil {
+		keep = st.Mode().Perm()
+		if perm&0o077 == 0 {
+			keep &= perm
+		}
+	}
+	tmp, err := createTemp(dir, perm)
 	if err != nil {
 		return err
 	}
@@ -144,15 +183,30 @@ func writeFileAtomic(path string, data []byte) error {
 		os.Remove(name)
 		return err
 	}
-	if err := os.Chmod(name, 0o644); err != nil {
-		os.Remove(name)
-		return err
+	if statErr == nil {
+		if err := os.Chmod(name, keep); err != nil {
+			os.Remove(name)
+			return err
+		}
 	}
 	if err := os.Rename(name, path); err != nil {
 		os.Remove(name)
 		return err
 	}
 	return nil
+}
+
+// createTemp is like os.CreateTemp but creates the file with perm (subject to
+// the umask) instead of always 0600.
+func createTemp(dir string, perm fs.FileMode) (*os.File, error) {
+	for i := 0; ; i++ {
+		name := filepath.Join(dir, ".aocd-"+strconv.FormatUint(rand.Uint64(), 36))
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, fs.ErrExist) && i < 100 {
+			continue
+		}
+		return f, err
+	}
 }
 
 func expandHome(p string) string {

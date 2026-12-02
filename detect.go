@@ -23,8 +23,12 @@ var (
 //	2026/day_05_part2.go                   (day from the file name)
 //
 // Years 2015-2029 and days 1-25 are recognised; a day written with a leading zero
-// ("01") is fine. The path must contain one unambiguous year and day. Builds made
-// with -trimpath have no absolute path, so use Today or explicit values there.
+// ("01") is fine. The path must contain one unambiguous year and day. The day is
+// taken from the file name or its folder; if both name a day and they differ
+// (day07/p2.go), that is ambiguous and an error. Builds made with -trimpath
+// record a module-relative path such as "github.com/you/AdventOfCode2026/day01/main.go";
+// detection still works when the year and day appear in that path (in the module
+// path or folder names), otherwise use Today or explicit values.
 func Here() (year, day int, err error) {
 	_, file, _, ok := runtime.Caller(1)
 	if !ok {
@@ -70,20 +74,33 @@ func detect(file string) (year, day int, err error) {
 	}
 	year, _ = strconv.Atoi(years[0])
 
-	// Day from the file name (ignoring a trailing "part..."), then from its folder.
+	// Day from the file name (ignoring a trailing "part...") and from its folder.
 	base := filepath.Base(file)
 	base = strings.TrimSuffix(base, filepath.Ext(base))
 	base, _, _ = strings.Cut(base, "part")
-	candidates := []string{base, filepath.Base(filepath.Dir(file))}
-	for _, name := range candidates {
-		name = yearRe.ReplaceAllString(name, "")
-		days := unique(dayRe.FindAllString(name, -1))
-		if len(days) == 1 {
-			d, _ := strconv.Atoi(days[0])
-			return year, d, nil
-		}
+	fileDay := dayIn(base)
+	dirDay := dayIn(filepath.Base(filepath.Dir(file)))
+	switch {
+	case fileDay != 0 && dirDay != 0 && fileDay != dirDay:
+		return 0, 0, fmt.Errorf("%w: file name says day %d but folder says day %d in %s", ErrDetect, fileDay, dirDay, file)
+	case fileDay != 0:
+		return year, fileDay, nil
+	case dirDay != 0:
+		return year, dirDay, nil
 	}
 	return 0, 0, fmt.Errorf("%w: no unambiguous day in %s", ErrDetect, file)
+}
+
+// dayIn returns the single day number in a file or folder name, or 0 if there
+// is none or more than one.
+func dayIn(name string) int {
+	name = yearRe.ReplaceAllString(name, "")
+	days := unique(dayRe.FindAllString(name, -1))
+	if len(days) != 1 {
+		return 0
+	}
+	d, _ := strconv.Atoi(days[0])
+	return d
 }
 
 func unique(in []string) []string {

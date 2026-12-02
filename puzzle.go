@@ -34,7 +34,8 @@ func (c *Client) Input(year, day int) (string, error) {
 	}
 	b, err := os.ReadFile(p.input)
 	if err == nil {
-		return strings.TrimRight(string(b), "\r\n"), nil
+		// The Python aocd on Windows writes the cache with \r\n line endings.
+		return strings.TrimRight(strings.ReplaceAll(string(b), "\r\n", "\n"), "\r\n"), nil
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
@@ -50,7 +51,7 @@ func (c *Client) Input(year, day int) (string, error) {
 	case status >= 400:
 		return "", &HTTPError{Status: status, URL: u}
 	}
-	if err := writeFileAtomic(p.input, body); err != nil {
+	if err := writeFileAtomic(p.input, body, 0o644); err != nil {
 		return "", err
 	}
 	return strings.TrimRight(string(body), "\r\n"), nil
@@ -143,7 +144,9 @@ type Result struct {
 	Value   string
 	// Message is the server's reply, or the reason aocd refused to post.
 	Message string
-	// Posted is true if the answer was actually sent to adventofcode.com.
+	// Posted is true if the answer was sent to adventofcode.com, even if no
+	// usable reply came back (then Submit also returns an error, and the attempt
+	// is recorded so that the same answer is not sent again blindly).
 	Posted bool
 }
 
@@ -166,10 +169,19 @@ var (
 //   - an earlier correct answer for that part differs from it.
 //
 // It returns ErrNonAnswer for "" and "None", and ErrSameAsPartA when part b is
-// given the part a answer. answer may be a string or any integer, an integral
-// float, or a *big.Int. With PartAuto the part is chosen from whether part a is
-// solved. If the server says you answered too recently, Submit waits and retries
-// (unless WithoutCooldownWait was used).
+// given the part a answer. answer may be a string, a []byte, any integer type
+// (including named ones, unless they have a String method such as
+// time.Duration or an enum), an integral float, or an integral *big.Int,
+// *big.Float or *big.Rat; anything else is an error. The value is sent exactly
+// as given (no whitespace trimming). With PartAuto the part is chosen from
+// whether part a is solved. If the server says you answered too recently, Submit
+// waits and retries (unless WithoutCooldownWait was used).
+//
+// If the answer was sent but no usable reply came back (a dropped connection,
+// a non-200 status or a page without the expected content), Submit returns an
+// error with Result.Posted set, and records the attempt in the submission history
+// with an "aocd: unknown result" message. Later submissions of the same value for
+// that part are then blocked: check the website before retrying by hand.
 func (c *Client) Submit(year, day int, part Part, answer any) (Result, error) {
 	if err := validate(year, day); err != nil {
 		return Result{}, err
@@ -241,26 +253,39 @@ func (c *Client) submit(token string, p puzzlePaths, year, day int, part Part, v
 
 	u := c.puzzleURL(year, day) + "/answer"
 	form := url.Values{"level": {strconv.Itoa(int(part))}, "answer": {value}}.Encode()
-	status, body, err := c.post(u, token, form)
+	status, body, sent, err := c.post(u, token, form)
+	when := c.now().In(aocTZ).Format("2006-01-02 15:04:05.999999-07:00")
+	res.Posted = sent
+	// unknown records an attempt the server may have judged without us seeing the
+	// verdict, so that the same value is not sent again blindly.
+	unknown := func(cause error) error {
+		msg := strings.ReplaceAll(cause.Error(), token, "...")
+		s := Submission{Part: letter, Value: value, When: when, Message: unknownResultPrefix + " (request failed: " + msg + ")"}
+		if err := appendSubmission(p.post, s); err != nil {
+			return errors.Join(cause, err)
+		}
+		return cause
+	}
 	if err != nil {
+		if sent {
+			return res, unknown(err)
+		}
 		return res, err
 	}
-	when := c.now().In(aocTZ).Format("2006-01-02 15:04:05.999999-07:00")
 	if status != http.StatusOK {
-		return res, &HTTPError{Status: status, URL: u}
+		return res, unknown(&HTTPError{Status: status, URL: u})
 	}
-	res.Posted = true
-	doc := parseHTML(body)
 	if strings.Contains(string(body), "[Log In]") {
+		// Not logged in: the server did not judge the answer, so it is not recorded.
 		return res, ErrDeadToken
 	}
-	article := findFirst(doc, "article")
+	article := findFirst(parseHTML(body), "article")
 	if article == nil {
-		return res, fmt.Errorf("aocd: unexpected reply from %s (no <article>)", u)
+		return res, unknown(fmt.Errorf("aocd: unexpected reply from %s (no <article>)", u))
 	}
 	message := textOf(article)
 	res.Message = message
-	if err := appendSubmission(p.post, prev, Submission{Part: letter, Value: value, When: when, Message: message}); err != nil {
+	if err := appendSubmission(p.post, Submission{Part: letter, Value: value, When: when, Message: message}); err != nil {
 		return res, err
 	}
 
@@ -310,16 +335,28 @@ func (c *Client) submit(token string, p puzzlePaths, year, day int, part Part, v
 	return res, nil
 }
 
+// unknownResultPrefix starts the message recorded for a submission that was sent
+// but got no usable reply. The Python aocd treats such an entry like any other
+// unrecognised reply: it blocks resending the same value.
+const unknownResultPrefix = "aocd: unknown result"
+
 // blockedBy returns a reason if previous submissions show value need not be sent.
 func blockedBy(prev []Submission, letter, value string) string {
-	valueInt, valueIsInt := new(big.Int).SetString(value, 10)
+	// Like Python's int(), surrounding whitespace is ignored when comparing numbers.
+	valueInt, valueIsInt := new(big.Int).SetString(strings.TrimSpace(value), 10)
 	for _, r := range prev {
 		if r.Part != letter ||
 			strings.HasPrefix(r.Message, "You gave an answer too recently") ||
 			strings.HasPrefix(r.Message, "You don't seem to be solving the right level") {
 			continue
 		}
-		prevInt, prevIsInt := new(big.Int).SetString(r.Value, 10)
+		if strings.HasPrefix(r.Message, unknownResultPrefix) {
+			if r.Value == value {
+				return fmt.Sprintf("aocd will not submit that answer again. At %s a previous attempt to submit this answer failed without a reply; check the website before retrying.\n%s", r.When, r.Message)
+			}
+			continue
+		}
+		prevInt, prevIsInt := new(big.Int).SetString(strings.TrimSpace(r.Value), 10)
 		intro := fmt.Sprintf("aocd will not submit that answer. At %s you've previously submitted %s and the server responded with:\n%s\n", r.When, r.Value, r.Message)
 		switch {
 		case strings.HasPrefix(r.Message, "That's the right answer"):
@@ -388,12 +425,18 @@ func readSubmissions(path string) ([]Submission, error) {
 	return out, nil
 }
 
-func appendSubmission(path string, prev []Submission, s Submission) error {
+// appendSubmission adds s to the history file. The file is read again first, so
+// entries written by other processes since the last read are kept.
+func appendSubmission(path string, s Submission) error {
+	prev, err := readSubmissions(path)
+	if err != nil {
+		return err
+	}
 	out, err := json.MarshalIndent(append(prev, s), "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, out)
+	return writeFileAtomic(path, out, 0o644)
 }
 
 func saveAnswer(path, value string) error {
@@ -401,7 +444,7 @@ func saveAnswer(path, value string) error {
 	if b, err := os.ReadFile(path); err == nil && string(b) == value {
 		return nil
 	}
-	return writeFileAtomic(path, []byte(value))
+	return writeFileAtomic(path, []byte(value), 0o644)
 }
 
 func (c *Client) answer(token string, p puzzlePaths, year, day int, part Part) (string, error) {

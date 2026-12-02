@@ -1,16 +1,19 @@
 package aocd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +33,7 @@ type Client struct {
 	baseURL        string
 	userAgent      string
 	hc             *http.Client
+	getTimeout     time.Duration // limit for GETs; 0 when the user supplied hc
 	waitOnCooldown bool
 
 	sleep func(time.Duration)
@@ -59,8 +63,17 @@ func WithUserAgent(ua string) Option { return func(c *Client) { c.userAgent = ua
 // WithBaseURL points the client at another server. Meant for tests.
 func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = strings.TrimRight(u, "/") } }
 
-// WithHTTPClient replaces the underlying http.Client.
-func WithHTTPClient(hc *http.Client) Option { return func(c *Client) { c.hc = hc } }
+// WithHTTPClient replaces the underlying http.Client. Its own Timeout then
+// applies to every request, including answer submissions, so leave it unset or
+// generous: a POST cut short after the server judged the answer loses the reply.
+// A nil hc is ignored.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.hc, c.getTimeout = hc, 0
+		}
+	}
+}
 
 // WithoutCooldownWait makes Submit return a TooRecent result instead of sleeping
 // and retrying when the server says an answer was submitted too recently.
@@ -68,10 +81,13 @@ func WithoutCooldownWait() Option { return func(c *Client) { c.waitOnCooldown = 
 
 // New creates a Client.
 func New(opts ...Option) (*Client, error) {
+	// The http.Client has no overall Timeout: an answer POST must not be
+	// abandoned after the server judged it. GETs get getTimeout via their context.
 	c := &Client{
 		baseURL:        defaultBaseURL,
 		userAgent:      defaultUserAgent,
-		hc:             &http.Client{Timeout: 30 * time.Second},
+		hc:             &http.Client{},
+		getTimeout:     30 * time.Second,
 		waitOnCooldown: true,
 		sleep:          time.Sleep,
 		now:            time.Now,
@@ -128,16 +144,21 @@ func (c *Client) userID(token string) (string, error) {
 	defer c.mu.Unlock()
 	path := filepath.Join(c.configDir, "token2id.json")
 	if c.token2id == nil {
-		c.token2id = map[string]string{}
+		m := map[string]string{}
 		b, err := os.ReadFile(path)
 		switch {
 		case err == nil:
-			if err := json.Unmarshal(b, &c.token2id); err != nil {
+			// On error c.token2id stays nil, so the file is read again next time.
+			if err := json.Unmarshal(b, &m); err != nil {
 				return "", fmt.Errorf("aocd: reading %s: %w", path, err)
+			}
+			if m == nil { // the file held "null"
+				m = map[string]string{}
 			}
 		case !errors.Is(err, fs.ErrNotExist):
 			return "", err
 		}
+		c.token2id = m
 	}
 	if id, ok := c.token2id[token]; ok {
 		return id, nil
@@ -158,7 +179,8 @@ func (c *Client) userID(token string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := writeFileAtomic(path, out); err != nil {
+	// The file holds session tokens, so keep it private to the user.
+	if err := writeFileAtomic(path, out, 0o600); err != nil {
 		return "", err
 	}
 	return owner, nil
@@ -166,20 +188,33 @@ func (c *Client) userID(token string) (string, error) {
 
 // get performs a rate-limited GET with the session cookie.
 func (c *Client) get(url, token string, followRedirects bool) (int, []byte, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	ctx := context.Background()
+	if c.getTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.getTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	return c.do(req, token, followRedirects)
 }
 
-func (c *Client) post(url, token string, form string) (int, []byte, error) {
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(form))
+// post sends a form without following redirects and without a time limit of its
+// own. sent reports whether the request may have reached the server (its
+// headers were written), even when err is not nil.
+func (c *Client) post(url, token string, form string) (status int, body []byte, sent bool, err error) {
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+		http.MethodPost, url, strings.NewReader(form))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return c.do(req, token, true)
+	status, body, err = c.do(req, token, false)
+	return status, body, wrote.Load(), err
 }
 
 func (c *Client) do(req *http.Request, token string, followRedirects bool) (int, []byte, error) {
